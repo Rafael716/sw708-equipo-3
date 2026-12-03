@@ -1,0 +1,4 @@
+$ depcruise src/monitoreo/dominio --config .dependency-cruiser.cjs --exclude "\\.spec\\.ts$"
+
+✔ no dependency violations found (32 modules, 65 dependencies cruised)
+
