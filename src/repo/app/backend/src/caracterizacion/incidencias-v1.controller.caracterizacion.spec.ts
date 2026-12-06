@@ -1,9 +1,13 @@
+import { HttpException } from '@nestjs/common';
 import {
   IncidenciasV1Controller,
 } from '../monitoreo/http/incidencias-v1.controller';
 import {
   RegistrarIncidenciaUseCase,
 } from '../monitoreo/dominio/registrar-incidencia.use-case';
+import {
+  ErrorDeIncidencia,
+} from '../monitoreo/dominio/errores-incidencia';
 import {
   IncidenciasEnMemoriaAdapter,
 } from '../monitoreo/infraestructura/incidencias-en-memoria.adapter';
@@ -33,13 +37,45 @@ function crearControlador() {
   return new IncidenciasV1Controller(useCase);
 }
 
-function requestConUsuario(usuarioId: string = USUARIO) {
+function requestConUsuario(
+  usuarioId: string = USUARIO,
+  contentType: string = 'application/json',
+) {
   return {
     headers: {
-      'content-type': 'application/json',
+      'content-type': contentType,
     } as Record<string, string | string[] | undefined>,
     user: { id_usuario: usuarioId },
   } as unknown as Request;
+}
+
+function requestPersonalizado(opciones: {
+  usuario?: { id_usuario?: string };
+  contentType?: string;
+}) {
+  const headers: Record<string, string | string[] | undefined> = {};
+  if (opciones.contentType !== undefined) {
+    headers['content-type'] = opciones.contentType;
+  }
+  return {
+    headers,
+    user: opciones.usuario,
+  } as unknown as Request;
+}
+
+async function capturarError(fn: () => Promise<unknown>) {
+  try {
+    await fn();
+    return null;
+  } catch (error) {
+    if (error instanceof HttpException) {
+      return {
+        status: error.getStatus(),
+        body: error.getResponse(),
+      };
+    }
+    throw error;
+  }
 }
 
 const PETICION_VALIDA = {
@@ -168,6 +204,299 @@ describe('IncidenciasV1Controller.crearIncidencia — caracterización', () => {
           requestConUsuario(),
         ),
       ).rejects.toThrow();
+    });
+  });
+
+  describe('casos borde propuestos con IA (paso 3)', () => {
+    it('cuerpo null -> 400 VALIDACION', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          null as unknown as typeof PETICION_VALIDA,
+          requestConUsuario(),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          codigo: 'VALIDACION',
+          mensaje: 'El cuerpo de la petición debe ser un JSON válido',
+        },
+      });
+    });
+
+    it('cuerpo arreglo [] -> 400 VALIDACION', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          [] as unknown as typeof PETICION_VALIDA,
+          requestConUsuario(),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          codigo: 'VALIDACION',
+          mensaje: 'El cuerpo de la petición debe ser un JSON válido',
+        },
+      });
+    });
+
+    it('sin header content-type -> 400 VALIDACION', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          PETICION_VALIDA,
+          requestPersonalizado({ usuario: { id_usuario: USUARIO } }),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          codigo: 'VALIDACION',
+          mensaje: 'El cuerpo de la petición debe ser un JSON válido',
+        },
+      });
+    });
+
+    it('content-type en mayúsculas con charset -> acepta petición', async () => {
+      const controlador = crearControlador();
+      const res = await controlador.crearIncidencia(
+        PETICION_VALIDA,
+        requestConUsuario(USUARIO, 'APPLICATION/JSON; charset=utf-8'),
+      );
+      expect(res.grado_severidad).toBe(4);
+    });
+
+    it('descripcion no es string (número) -> 400 VALIDACION (cubre línea 182)', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          {
+            ...PETICION_VALIDA,
+            descripcion: 123,
+          } as unknown as typeof PETICION_VALIDA,
+          requestConUsuario(),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          campo: 'descripcion',
+          codigo: 'VALIDACION',
+          mensaje: 'El campo descripcion debe ser texto',
+        },
+      });
+    });
+
+    it('descripcion null -> 400 DESCRIPCION_VACIA', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          {
+            ...PETICION_VALIDA,
+            descripcion: null,
+          } as unknown as typeof PETICION_VALIDA,
+          requestConUsuario(),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          campo: 'descripcion',
+          codigo: 'DESCRIPCION_VACIA',
+          mensaje: 'La descripción no puede estar vacía',
+        },
+      });
+    });
+
+    it('descripcion solo espacios -> 400 DESCRIPCION_VACIA', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          { ...PETICION_VALIDA, descripcion: '   ' },
+          requestConUsuario(),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          campo: 'descripcion',
+          codigo: 'DESCRIPCION_VACIA',
+          mensaje: 'La descripción no puede estar vacía',
+        },
+      });
+    });
+
+    it('grado_severidad en cero (0) -> 400 SEVERIDAD_INVALIDA', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          { ...PETICION_VALIDA, grado_severidad: 0 },
+          requestConUsuario(),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          campo: 'grado_severidad',
+          codigo: 'SEVERIDAD_INVALIDA',
+          mensaje: 'El grado de severidad debe ser un entero entre 1 y 5',
+        },
+      });
+    });
+
+    it('grado_severidad negativo (-1) -> 400 SEVERIDAD_INVALIDA', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          { ...PETICION_VALIDA, grado_severidad: -1 },
+          requestConUsuario(),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          campo: 'grado_severidad',
+          codigo: 'SEVERIDAD_INVALIDA',
+          mensaje: 'El grado de severidad debe ser un entero entre 1 y 5',
+        },
+      });
+    });
+
+    it('grado_severidad decimal (3.5) -> 400 SEVERIDAD_INVALIDA', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          { ...PETICION_VALIDA, grado_severidad: 3.5 },
+          requestConUsuario(),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          campo: 'grado_severidad',
+          codigo: 'SEVERIDAD_INVALIDA',
+          mensaje: 'El grado de severidad debe ser un entero entre 1 y 5',
+        },
+      });
+    });
+
+    it('grado_severidad como string numérico ("4") -> 400 SEVERIDAD_INVALIDA', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          {
+            ...PETICION_VALIDA,
+            grado_severidad: '4',
+          } as unknown as typeof PETICION_VALIDA,
+          requestConUsuario(),
+        ),
+      );
+      expect(err).toEqual({
+        status: 400,
+        body: {
+          campo: 'grado_severidad',
+          codigo: 'SEVERIDAD_INVALIDA',
+          mensaje: 'El grado de severidad debe ser un entero entre 1 y 5',
+        },
+      });
+    });
+
+    it('grado_severidad en límite inferior (1) -> crea incidencia', async () => {
+      const controlador = crearControlador();
+      const res = await controlador.crearIncidencia(
+        { ...PETICION_VALIDA, grado_severidad: 1 },
+        requestConUsuario(),
+      );
+      expect(res.grado_severidad).toBe(1);
+    });
+
+    it('grado_severidad en límite superior (5) -> crea incidencia', async () => {
+      const controlador = crearControlador();
+      const res = await controlador.crearIncidencia(
+        { ...PETICION_VALIDA, grado_severidad: 5 },
+        requestConUsuario(),
+      );
+      expect(res.grado_severidad).toBe(5);
+    });
+
+    it('request.user undefined -> 401 NO_AUTENTICADO', async () => {
+      const controlador = crearControlador();
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(
+          PETICION_VALIDA,
+          requestPersonalizado({ contentType: 'application/json' }),
+        ),
+      );
+      expect(err).toEqual({
+        status: 401,
+        body: {
+          codigo: 'NO_AUTENTICADO',
+          mensaje: 'Usuario no autenticado',
+        },
+      });
+    });
+
+    it('operación en estado Pendiente -> 409 OPERACION_NO_ACTIVA', async () => {
+      const incidencias = new IncidenciasEnMemoriaAdapter();
+      incidencias.sembrarTipo(TIPO);
+      incidencias.sembrarEstadoInicial(ESTADO_ABIERTA);
+      incidencias.sembrarOperacion(OPERACION, 'Pendiente');
+      const controlador = new IncidenciasV1Controller(
+        new RegistrarIncidenciaUseCase(incidencias),
+      );
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(PETICION_VALIDA, requestConUsuario()),
+      );
+      expect(err).toEqual({
+        status: 409,
+        body: {
+          codigo: 'OPERACION_NO_ACTIVA',
+          mensaje: 'La operación no está activa',
+        },
+      });
+    });
+
+    it('error inesperado no controlado -> 500 ERROR_INTERNO (cubre líneas 115-116)', async () => {
+      const useCaseFalla = {
+        ejecutar: jest.fn().mockRejectedValue(new Error('fallo de conexión')),
+      } as unknown as RegistrarIncidenciaUseCase;
+      const controlador = new IncidenciasV1Controller(useCaseFalla);
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(PETICION_VALIDA, requestConUsuario()),
+      );
+      expect(err).toEqual({
+        status: 500,
+        body: {
+          codigo: 'ERROR_INTERNO',
+          mensaje: 'Ocurrió un error inesperado. Intente nuevamente.',
+        },
+      });
+    });
+
+    it('ErrorDeIncidencia con codigo ERROR_INTERNO -> 500 ERROR_INTERNO ocultando detalle', async () => {
+      const useCaseFalla = {
+        ejecutar: jest
+          .fn()
+          .mockRejectedValue(
+            new ErrorDeIncidencia(
+              'ERROR_INTERNO',
+              'No hay estados configurados',
+            ),
+          ),
+      } as unknown as RegistrarIncidenciaUseCase;
+      const controlador = new IncidenciasV1Controller(useCaseFalla);
+      const err = await capturarError(() =>
+        controlador.crearIncidencia(PETICION_VALIDA, requestConUsuario()),
+      );
+      expect(err).toEqual({
+        status: 500,
+        body: {
+          codigo: 'ERROR_INTERNO',
+          mensaje: 'Ocurrió un error inesperado. Intente nuevamente.',
+        },
+      });
     });
   });
 });
